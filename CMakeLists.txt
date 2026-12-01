@@ -15,3 +15,11 @@ target_include_directories(cppgrm INTERFACE
 )
 
 add_library(grm::cppgrm ALIAS cppgrm)
+
+option(CPPGRM_BUILD_TESTS "Build cppgrm's tests" OFF)
+if(CPPGRM_BUILD_TESTS)
+    enable_testing()
+    add_executable(test_discover tests/test_discover.cpp)
+    target_link_libraries(test_discover PRIVATE cppgrm)
+    add_test(NAME discover_hidden_node COMMAND test_discover)
+endif()
