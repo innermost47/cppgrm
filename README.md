@@ -21,6 +21,7 @@ On top of the solver, an optional layer (`grm_belief.hpp`) gives each node a **b
   - **Skip:** When every measurement falls where the beliefs expected it, the views answer and the full solve is skipped; a surprise brings the solver back.
   - **Non-intrusive:** `grm.hpp` is untouched. Beliefs enter a solve as extra measurements, and they learn only what the network added to them, never their own prediction.
   - **Deterministic:** No randomness anywhere; the same inputs give the same beliefs, to the bit.
+- **Discovery (optional, `discover.hpp`):** Tells whether a relation's residuals show a node nobody mentioned (same numbers as `pygrm.discover.hidden_node`). It refuses to invent one when nothing is missing, and does not judge on too few rows.
 
 ## Requirements
 
@@ -189,6 +190,61 @@ g++ -std=c++17 -O2 -Wall -Wextra -o test_belief test_belief.cpp && ./test_belief
 ```
 
 `test_belief.cpp` checks: identity with the plain solver when nothing is attached, prediction of the next bar, rewinding, simplification of the laws, skipping on a known pattern, a surprise handled by the solver, relearning after a lasting change, and determinism.
+
+## Discovery: finding a node nobody mentioned
+
+`discover.hpp` is independent of the solver (it does not even include `grm.hpp`). It reads the residuals of one relation, row after row, and says whether they point to something missing.
+
+A residual is how far the relation is from holding on one row, **divided by the relation's sigma**. If the residuals keep the same sign far beyond what chance gives, a node is missing from the relation:
+
+- `t = |mean| / (sd / sqrt(n))` must be above `threshold` (3 by default),
+- and `|mean|` must be above 1 sigma,
+- and there must be at least `min_rows` rows (10 by default); below that, it does not judge.
+
+```cpp
+namespace grm::discover {
+    struct HiddenNode {
+        bool needed;        // is a node missing?
+        double value;       // the mean residual: what the missing node would carry, in sigmas
+        double sigma;       // its uncertainty (standard error of the mean), in sigmas
+        double t;           // how many of those it stands from zero
+        std::size_t rows;   // rows judged
+    };
+    HiddenNode hidden_node(const std::vector<double> &residuals, double threshold = 3.0, std::size_t min_rows = 10);
+}
+```
+
+### Example: a factor nobody wrote down
+
+The model says `power = voltage * current` (in log space, sigma 0.01 dex). The data were made with a factor of 2 that nobody wrote down.
+
+```cpp
+#include <cmath>
+#include <iostream>
+#include <vector>
+#include "discover.hpp"
+
+int main() {
+    const double sigma = 0.01; // the relation's sigma, in dex
+    std::vector<double> residuals;
+    for (int row = 0; row < 20; ++row) {
+        const double U = 1.0 + row, I = 0.5 + 0.1 * row;
+        const double P = 2.0 * U * I * (1.0 + 0.005 * std::sin(row)); // the hidden factor, plus a small wobble
+        const double r = std::log10(P) - std::log10(U) - std::log10(I); // how far the relation is from holding
+        residuals.push_back(r / sigma);                                  // in its sigmas
+    }
+    grm::discover::HiddenNode h = grm::discover::hidden_node(residuals);
+    std::cout << "missing node: " << (h.needed ? "yes" : "no") << "\n";              // yes
+    std::cout << "it carries " << h.value << " sigmas, t = " << h.t << "\n";         // 30.1 sigmas, t = 878
+    std::cout << "as a factor: " << std::pow(10.0, h.value * sigma) << "\n";         // 2.00003
+}
+```
+
+Without the factor (only the wobble), `needed` is `false`: nothing is invented.
+
+### Using it with a network
+
+`grm::Result` gives node values, not per-relation residuals, so the residuals are computed by the caller: evaluate the relation on each solved (or measured) row, divide by its sigma, and pass the list to `hidden_node`. When a node is needed, add it to the network (for a log-linear relation: a new positive node with coefficient 1 in that relation, guessed at `10^(value * sigma)`) and solve again.
 
 ## License
 
