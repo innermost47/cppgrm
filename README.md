@@ -5,14 +5,22 @@
 
 `cppgrm` is a lightweight, **header-only** C++ port of the Global Relational Model (`grm.py`) engine. It solves sparse or dense systems of mathematical relations over node networks using weighted least squares, Householder QR factorization, Gauss-Newton iterations, and Levenberg-Marquardt damping.
 
+On top of the solver, an optional layer (`grm_belief.hpp`) gives each node a **belief**: a law of its value in time, learned from what the network finds, plus a small learned **view** of the nodes around it. With it, a network can predict, remember, and skip work when nothing surprising happens.
+
 ## Features
 
-- **Header-only:** No complicated compilation steps or pre-compiled binaries required; just drop `grm.hpp` into your project or fetch it via CMake.
+- **Header-only:** No complicated compilation steps or pre-compiled binaries required; just drop the headers into your project or fetch them via CMake.
 - **Multiple Relation Types:**
   - **Log-linear relations:** Ideal for products, ratios, and power-laws (`sum(coeff * log10(node)) = rhs`).
   - **Sum relations:** Linear combinations of node values with arbitrary exponents (`sum(coeff * value^p) = K`).
   - **Arbitrary Functions (`fn`):** Custom equations with optional analytic gradients or automatic finite-difference fallback.
 - **Robust Solver:** Combines warm-starts on linear subsets, exact steps for log-linear networks, damped Gauss-Newton, continuation methods for tight nonlinear constraints, and covariance/uncertainty estimation.
+- **Beliefs (optional, `grm_belief.hpp`):** Each node can learn a law of its value in time (level, trend, periodic modes) and a sketch of the network around it.
+  - **Predict:** Read a node's value before it is measured (`recall(name, t)` in the future).
+  - **Remember:** Rewind any node to any past time from its law alone; the law simplifies as it ages (modes the data no longer supports are dropped).
+  - **Skip:** When every measurement falls where the beliefs expected it, the views answer and the full solve is skipped; a surprise brings the solver back.
+  - **Non-intrusive:** `grm.hpp` is untouched. Beliefs enter a solve as extra measurements, and they learn only what the network added to them, never their own prediction.
+  - **Deterministic:** No randomness anywhere; the same inputs give the same beliefs, to the bit.
 
 ## Requirements
 
@@ -61,6 +69,126 @@ int main() {
     return 0;
 }
 ```
+
+## Beliefs: nodes that learn their own law in time
+
+`grm_belief.hpp` wraps an existing `grm::Network` in a `grm::Mind`. You keep building and solving your network as before; the mind adds three things per attached node:
+
+| Piece    | What it is                                                                                                                                                                                                                      |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Belief` | The node's law in time: a level, a slow trend and periodic modes (cosine/sine pairs over chosen periods), fitted by recursive least squares with forgetting. It gives a value and a doubt at any time: past, present or future. |
+| `View`   | The node's sketch of the others: its value as a weighted sum of theirs (in solver space), keeping only the few that matter.                                                                                                     |
+| `Mind`   | Runs the network moment by moment: injects beliefs as measurements, solves (or skips when nothing is surprising), then lets every belief and view learn.                                                                        |
+
+Values live in the solver's space: `log10(value)` for positive nodes, the value itself for signed (`lin`) nodes. The mind must be told which nodes are `lin` when they are attached.
+
+### Example: learning a rhythm
+
+A network of three nodes: `force` and `palm` (signed) are measured on every beat; `loudness` (positive) is never measured, the relation gives it.
+
+```cpp
+#include <cmath>
+#include <iostream>
+#include "grm_belief.hpp"
+
+int main() {
+    grm::Network net;
+    net.add_node("force", 0.0, /*lin=*/true);
+    net.add_node("palm", 0.0, /*lin=*/true);
+    net.add_node("loudness", 1.0);
+    const int f = net.index("force"), p = net.index("palm"), l = net.index("loudness");
+    // loudness = 0.8 * exp(force) * (1 - 0.6 * palm), written as f(values) = 0
+    net.add_fn("loudness law", {"force", "palm", "loudness"},
+        [f, p, l](const grm::Values &v) {
+            return std::log10(v[l]) - std::log10(0.8 * std::exp(v[f]) * (1.0 - 0.6 * v[p]));
+        }, 1e-6);
+
+    grm::MindSettings settings;
+    settings.belief.periods = {2, 3, 4, 8, 16}; // periods the laws may use, in your time unit (here: beats)
+
+    grm::Mind mind(net, settings);
+    mind.attach("force", /*lin=*/true);
+    mind.attach("palm", /*lin=*/true);
+    mind.attach("loudness");
+
+    const double force[4] = {0.875, -0.25, 0.0, -0.25};
+    const double palm[4]  = {0.0, 0.5, 0.0, 0.0};
+
+    for (int t = 0; t < 128; ++t) {
+        grm::Step step = mind.step(t, {{"force", {force[t % 4], 0.02}},
+                                       {"palm",  {palm[t % 4], 0.02}}});
+        // step.result is a grm::Result, as from Network::solve
+        // step.solved tells whether the network was solved (true) or the views answered (false)
+    }
+
+    std::cout << "next beat's loudness, before it is played: " << mind.recall("loudness", 128) << "\n";
+    std::cout << "force at beat 0, from memory: " << mind.recall("force", 0) << "\n";
+    std::cout << "numbers in force's law: " << mind.belief("force").size() << "\n";
+    std::cout << "solves: " << mind.solves() << ", skipped: " << mind.skipped() << "\n";
+}
+```
+
+On this pattern the laws find the rhythm, keep only the modes they need (3 numbers for `force`), predict the next bar exactly, and after about ten bars answer every beat without solving. A beat played differently is a surprise: that node's belief steps aside, the network is solved, and the law reopens to relearn.
+
+### API
+
+```cpp
+// a node gets a belief (lin: a signed node of the network)
+void Mind::attach(const std::string &name, bool lin = false);
+
+// one moment: solve (or skip when nothing is surprising), then learn
+grm::Step Mind::step(double t, const std::map<std::string, grm::Measurement> &measured);
+
+// a node's law read at any time, as a value (rewind or run ahead)
+double Mind::recall(const std::string &name, double t) const;
+
+// the measurements with the beliefs added (to call Network::solve yourself)
+std::map<std::string, grm::Measurement> Mind::with_beliefs(double t, const std::map<std::string, grm::Measurement> &measured) const;
+
+// the measured nodes far from what their belief expected
+std::vector<std::string> Mind::surprising(double t, const std::map<std::string, grm::Measurement> &measured) const;
+
+// the views' answer, without a solve
+grm::Result Mind::imagine(double t, const std::map<std::string, grm::Measurement> &measured) const;
+
+const grm::Belief &Mind::belief(const std::string &name) const; // .at(t), .doubt(t), .size(), .knows(), .calm()
+std::vector<std::string> Mind::attends(const std::string &name) const; // the nodes its view still uses
+int Mind::solves() const;
+int Mind::skipped() const;
+```
+
+### Settings
+
+| Setting              | Default | Meaning                                                                                                             |
+| -------------------- | ------- | ------------------------------------------------------------------------------------------------------------------- |
+| `belief.periods`     | (empty) | Periods the laws may use, in the caller's time unit. Empty: level and trend only.                                   |
+| `belief.forgetting`  | `0.98`  | Per observation: how fast the old weighs less.                                                                      |
+| `belief.horizon`     | `64`    | Time scale of the trend; the doubt also grows with distance from the last observation over this scale.              |
+| `belief.keep`        | `3`     | A part of the law stays while its coefficient is above `keep` times its own doubt.                                  |
+| `belief.surprise`    | `4`     | Beyond this many sigmas, a belief reopens its whole law.                                                            |
+| `belief.prior`       | `100`   | Variance of a coefficient before any data.                                                                          |
+| `belief.settle`      | `3`     | Observations per number of the law before it may simplify (and after a surprise, before it is trusted alone again). |
+| `view_forgetting`    | `0.99`  | Forgetting of the views.                                                                                            |
+| `view_keep`          | `3`     | A view keeps a neighbour while its weight is above `view_keep` times its doubt.                                     |
+| `surprise`           | `3`     | A measurement this many sigmas from its belief is a surprise (the solver runs).                                     |
+| `widen`              | `10`    | When surprised, every other belief is held this many times more loosely.                                            |
+| `trust_after`        | `16`    | Full solves before the views may answer alone.                                                                      |
+| `skip_when_expected` | `true`  | Set to `false` to always solve (beliefs are still injected and learned).                                            |
+
+### Good to know
+
+- **Nothing changes until you attach a node.** A `Mind` with no node attached gives exactly what `Network::solve` gives, to the bit.
+- **Skipping needs every node attached.** The views only answer alone when they cover the whole network.
+- **In the fast path, only measurements are learned.** Beliefs never learn from the mind's own imagination.
+- **After a surprise, the law needs time.** It reopens and is trusted alone again after `settle` × (number of features) observations. Lower `settle` for faster recovery, at the cost of a less sure law.
+
+### Tests
+
+```bash
+g++ -std=c++17 -O2 -Wall -Wextra -o test_belief test_belief.cpp && ./test_belief
+```
+
+`test_belief.cpp` checks: identity with the plain solver when nothing is attached, prediction of the next bar, rewinding, simplification of the laws, skipping on a known pattern, a surprise handled by the solver, relearning after a lasting change, and determinism.
 
 ## License
 
