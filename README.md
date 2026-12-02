@@ -3,9 +3,22 @@
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
 [![C++ Standard](https://img.shields.io/badge/C%2B%2B-17-blue.svg)](https://en.cppreference.com/w/cpp/17)
 
-`cppgrm` is a lightweight, **header-only** C++ port of the Global Relational Model (`grm.py`) engine. It solves sparse or dense systems of mathematical relations over node networks using weighted least squares, Householder QR factorization, Gauss-Newton iterations, and Levenberg-Marquardt damping.
+`cppgrm` is a lightweight, **header-only** C++ implementation of the Global Relational Model engine. It solves sparse or dense systems of mathematical relations over node networks using weighted least squares, Householder QR factorization, Gauss-Newton iterations, and Levenberg-Marquardt damping.
 
-On top of the solver, an optional layer (`grm_belief.hpp`) gives each node a **belief**: a law of its value in time, learned from what the network finds, plus a small learned **view** of the nodes around it. With it, a network can predict, remember, and skip work when nothing surprising happens.
+On top of the solver, an optional layer (`grm_belief.hpp`) gives each node a **belief**: a law of its value in time, learned from what the network finds, plus a small learned **view** of the nodes around it. With it, a network can predict, remember, and skip work when nothing surprising happens. Another (`discover_groups.hpp`) finds where, and for which rows, a relation is missing something.
+
+## cppgrm and pygrm
+
+`cppgrm` started as a port of `grm.py` (pygrm), and its core still is one: the two give the same numbers. It is now also taking its own directions: some extensions exist only in C++.
+
+| Header                | Status                                                            |
+| --------------------- | ----------------------------------------------------------------- |
+| `grm.hpp`             | **Same numbers as pygrm.** The solver, step by step, as `grm.py`. |
+| `discover.hpp`        | **Same numbers as pygrm** (`pygrm.discover.hidden_node`).         |
+| `grm_belief.hpp`      | **C++ only.** Beliefs, views and minds.                           |
+| `discover_groups.hpp` | **C++ only.** Hidden nodes group by group.                        |
+
+The C++-only headers never change the shared ones: they only include them. A program that uses only `grm.hpp` and `discover.hpp` gives what pygrm gives.
 
 ## Features
 
@@ -22,6 +35,7 @@ On top of the solver, an optional layer (`grm_belief.hpp`) gives each node a **b
   - **Non-intrusive:** `grm.hpp` is untouched. Beliefs enter a solve as extra measurements, and they learn only what the network added to them, never their own prediction.
   - **Deterministic:** No randomness anywhere; the same inputs give the same beliefs, to the bit.
 - **Discovery (optional, `discover.hpp`):** Tells whether a relation's residuals show a node nobody mentioned (same numbers as `pygrm.discover.hidden_node`). It refuses to invent one when nothing is missing, and does not judge on too few rows.
+- **Discovery by groups (optional, `discover_groups.hpp`, C++ only):** A node is often missing only somewhere. The rows are split by a key you give (a colour, a place, a player, a day…) and each group is judged on its own, with the same rules; `exact` tells the groups where every row carried the same residual (the verdict to trust on noiseless data).
 
 ## Requirements
 
@@ -185,11 +199,16 @@ int Mind::skipped() const;
 
 ### Tests
 
+From the project's root:
+
 ```bash
-g++ -std=c++17 -O2 -Wall -Wextra -o test_belief test_belief.cpp && ./test_belief
+g++ -std=c++17 -O2 -Wall -Wextra -I. -o test_belief tests/test_belief.cpp
+./test_belief
 ```
 
-`test_belief.cpp` checks: identity with the plain solver when nothing is attached, prediction of the next bar, rewinding, simplification of the laws, skipping on a known pattern, a surprise handled by the solver, relearning after a lasting change, and determinism.
+On Windows with MinGW, add `-static` if the program prints nothing: without it, the executable may not find MinGW's C++ runtime DLLs and stops silently.
+
+`tests/test_belief.cpp` checks: identity with the plain solver when nothing is attached, prediction of the next bar, rewinding, simplification of the laws, skipping on a known pattern, a surprise handled by the solver, relearning after a lasting change, and determinism.
 
 ## Discovery: finding a node nobody mentioned
 
@@ -245,6 +264,61 @@ Without the factor (only the wobble), `needed` is `false`: nothing is invented.
 ### Using it with a network
 
 `grm::Result` gives node values, not per-relation residuals, so the residuals are computed by the caller: evaluate the relation on each solved (or measured) row, divide by its sigma, and pass the list to `hidden_node`. When a node is needed, add it to the network (for a log-linear relation: a new positive node with coefficient 1 in that relation, guessed at `10^(value * sigma)`) and solve again.
+
+## Discovery by groups: where something is missing
+
+`discover_groups.hpp` (C++ only) includes `discover.hpp` and changes nothing in it.
+
+```cpp
+namespace grm::discover {
+    // one verdict per key (keys: any ordered type), each group judged by hidden_node
+    template <class Key>
+    std::map<Key, HiddenNode> hidden_nodes_by(const std::vector<double> &residuals, const std::vector<Key> &keys,
+                                              double threshold = 3.0, std::size_t min_rows = 10);
+
+    // needed, and every row of the group carried the same residual
+    bool exact(const HiddenNode &verdict);
+}
+```
+
+With a single key for every row, `hidden_nodes_by` gives exactly what `hidden_node` gives. Groups are visited in the keys' order: the same rows give the same verdicts.
+
+### Example: a factor missing for one device only
+
+The same relation, `power = voltage * current`, measured on three devices. Only device B has a factor nobody wrote down. Judged all at once, the rows say that something is missing, but not where; judged group by group, they say which device, and what it carries.
+
+```cpp
+#include <cmath>
+#include <iostream>
+#include <string>
+#include <vector>
+#include "discover_groups.hpp"
+
+int main() {
+    const double sigma = 0.01; // the relation's sigma, in dex
+    const std::string devices[3] = {"A", "B", "C"};
+    std::vector<double> residuals;
+    std::vector<std::string> keys;
+    for (int row = 0; row < 60; ++row) {
+        const std::string device = devices[row % 3];
+        const double U = 1.0 + row, I = 0.5 + 0.1 * row;
+        const double factor = device == "B" ? 2.0 : 1.0;                   // the factor nobody wrote down
+        const double P = factor * U * I * (1.0 + 0.005 * std::sin(row));   // plus a small wobble
+        residuals.push_back((std::log10(P) - std::log10(U) - std::log10(I)) / sigma);
+        keys.push_back(device);
+    }
+
+    // all rows at once: needed = 1, 10.04 sigmas (something is missing, but not where)
+    grm::discover::HiddenNode all = grm::discover::hidden_node(residuals);
+    std::cout << "all rows: needed = " << all.needed << ", " << all.value << " sigmas\n";
+
+    // group by group: A: needed = 0 / B: needed = 1, factor 2.00045 / C: needed = 0
+    for (auto &[device, h] : grm::discover::hidden_nodes_by(residuals, keys))
+        std::cout << device << ": needed = " << h.needed << ", factor " << std::pow(10.0, h.value * sigma) << "\n";
+}
+```
+
+Note the mean over all rows (10 sigmas, a factor of about 1.26): it is a blend of the three devices and true for none of them. Grouping finds the node where it belongs.
 
 ## License
 
